@@ -182,7 +182,7 @@
         "type": "function",
         "z": "tab1",
         "name": "cập nhật trạng thái",
-        "func": "const t = msg.topic, p = msg.payload;\n  const s = flow.get('s') || { A: {}, B: {}, C: {} };\n  if (t === 'kho/status') s.online = String(p) === 'online';\n  else if (/^kho\\/zone\\/[ABC]$/.test(t)) s[t.slice(-1)] = (p && typeof p === 'object') ? p : {};\n  else return null;\n  flow.set('s', s);\n\n  const Z = [s.A, s.B, s.C];\n  const on = Z.filter(z => z.on).length;\n  const txt = z => s.online === false ? 'Không rõ' : z.on ? (z.pir ? 'SÁNG (có xe nâng)' : 'SÁNG (giữ đèn)') : 'Tắt';\n  const status = s.online === undefined ? 'Chờ ESP32...' : s.online ? 'ESP32 online' : 'ESP32 OFFLINE - mất kết nối';\n  return [{ payload: txt(Z[0]) }, { payload: txt(Z[1]) }, { payload: txt(Z[2]) },\n{ payload: Math.round((3 - on) / 3 * 100) }, { payload: on }, { payload: status }, {}];",
+        "func": "const t = msg.topic, p = msg.payload;\n  const s = flow.get('s') || { A: {}, B: {}, C: {} };\n  if (t === 'kho/status') { s.online = ['online', 'sim'].includes(String(p)); s.sim = String(p) === 'sim'; }\n  else if (/^kho\\/zone\\/[ABC]$/.test(t)) s[t.slice(-1)] = (p && typeof p === 'object') ? p : {};\n  else return null;\n  flow.set('s', s);\n\n  const Z = [s.A, s.B, s.C];\n  const on = Z.filter(z => z.on).length;\n  const txt = z => s.online === false ? 'Không rõ' : z.on ? (z.pir ? 'SÁNG (có xe nâng)' : 'SÁNG (giữ đèn)') : 'Tắt';\n  const status = s.online === undefined ? 'Chờ ESP32...' : s.sim ? 'Mô phỏng (Wokwi/ESP32 chưa chạy)' : s.online ? 'ESP32 online' : 'ESP32 OFFLINE - mất kết nối';\n  return [{ payload: txt(Z[0]) }, { payload: txt(Z[1]) }, { payload: txt(Z[2]) },\n{ payload: Math.round((3 - on) / 3 * 100) }, { payload: on }, { payload: status }, {}];",
         "outputs": 7,
         "timeout": 0,
         "noerr": 0,
@@ -359,13 +359,13 @@
         "id": "iE",
         "type": "inject",
         "z": "tab1",
-        "name": "mỗi 30s",
+        "name": "mỗi 5s",
         "props": [
             {
                 "p": "payload"
             }
         ],
-        "repeat": "30",
+        "repeat": "5",
         "crontab": "",
         "once": false,
         "onceDelay": 0.1,
@@ -385,8 +385,8 @@
         "type": "function",
         "z": "tab1",
         "name": "tính điện năng",
-        "func": "const s = flow.get('s') || {};\n  const now = Date.now();\n  const e = flow.get('e') || { used: 0, base: 0 };\n  // chi cong don khi ESP32 online va khoang cach hop ly (tranh cong don luc Node-RED tat)\n  if (e.t && s.online && now - e.t < 120000) {\nconst kwh = (now - e.t) / 3.6e9 * (Number(env.get('LAMP_W')) || 150); // kWh moi khu\ne.used += ['A', 'B', 'C'].filter(k => s[k] && s[k].on).length * kwh;\ne.base += 3 * kwh; // moc so sanh: ca 3 khu sang lien tuc\n  }\n  e.t = now;\n  flow.set('e', e);\n  const saved = e.base - e.used;\n  const pct = e.base ? Math.round(saved / e.base * 100) : 0;\n  return [{ payload: 'Dùng ' + e.used.toFixed(2) + ' kWh · tiết kiệm ' + saved.toFixed(2) + ' kWh (' + pct + '%)' }, {}];",
-        "outputs": 2,
+        "func": "const s = flow.get('s') || {};\n  const now = Date.now();\n  const e = flow.get('e') || { used: 0, base: 0 };\n  // chi cong don khi ESP32 online va khoang cach hop ly (tranh cong don luc Node-RED tat)\n  if (e.t && s.online && now - e.t < 120000) {\nconst kwh = (now - e.t) / 3.6e9 * (Number(env.get('LAMP_W')) || 150); // kWh moi khu\ne.used += ['A', 'B', 'C'].filter(k => s[k] && s[k].on).length * kwh;\ne.base += 3 * kwh; // moc so sanh: ca 3 khu sang lien tuc\n  }\n  e.t = now;\n  flow.set('e', e);\n  const saved = e.base - e.used;\n  const pct = e.base ? Math.round(saved / e.base * 100) : 0;\n  // output 3: gửi lên HiveMQ để index.html hiển thị cùng một số liệu (nguồn duy nhất là Node-RED)\n  return [{ payload: 'Dùng ' + e.used.toFixed(2) + ' kWh · tiết kiệm ' + saved.toFixed(2) + ' kWh (' + pct + '%)' }, {},\n    { topic: 'huit-khobai-nht/nangluong', payload: { used: e.used, base: e.base, pct }, retain: true }];",
+        "outputs": 3,
         "timeout": 0,
         "noerr": 0,
         "initialize": "",
@@ -400,6 +400,9 @@
             ],
             [
                 "d1"
+            ],
+            [
+                "mqL"
             ]
         ]
     },
@@ -721,7 +724,7 @@
         "type": "function",
         "z": "tab1",
         "name": "xe nâng giả (nhường Wokwi)",
-        "func": "if (flow.get('wokwiOn')) return null;  // Wokwi đang online -> không giả lập đè lên dữ liệu thật\n  // đóng vai ESP32: nhận kho/cmd/mode, mỗi 3s xe nâng giả đi A -> B -> C -> không có xe\n  if (msg.topic === 'kho/cmd/mode') flow.set('simMode', String(msg.payload));\n  else flow.set('pos', ((flow.get('pos') ?? -1) + 1) % 4);\n  const mode = flow.get('simMode') || 'auto', p = flow.get('pos') ?? 3;\n  const on = i => mode === 'on' ? 1 : mode === 'off' ? 0 : +(i === p);\n  return [[{ topic: 'kho/status', payload: 'online', retain: true }].concat(['A', 'B', 'C'].map((k, i) =>\n({ topic: 'kho/zone/' + k, payload: { pir: +(i === p), on: on(i) }, retain: true })))];",
+        "func": "if (flow.get('wokwiOn')) return null;  // Wokwi đang online -> không giả lập đè lên dữ liệu thật\n  // đóng vai ESP32 (báo kho/status=sim để dashboard không ghi \"ESP32 online\"): nhận kho/cmd/mode, mỗi 3s xe nâng giả đi A -> B -> C -> không có xe\n  if (msg.topic === 'kho/cmd/mode') flow.set('simMode', String(msg.payload));\n  else flow.set('pos', ((flow.get('pos') ?? -1) + 1) % 4);\n  const mode = flow.get('simMode') || 'auto', p = flow.get('pos') ?? 3;\n  const on = i => mode === 'on' ? 1 : mode === 'off' ? 0 : +(i === p);\n  return [[{ topic: 'kho/status', payload: 'sim', retain: true }].concat(['A', 'B', 'C'].map((k, i) =>\n({ topic: 'kho/zone/' + k, payload: { pir: +(i === p), on: on(i) }, retain: true })))];",
         "outputs": 1,
         "timeout": 0,
         "noerr": 0,
@@ -793,7 +796,7 @@
         "type": "function",
         "z": "tab1",
         "name": "Wokwi -> kho/*",
-        "func": "// Wokwi (HiveMQ, PREFIX huit-khobai-nht) -> topic kho/* mà cả flow đang dùng\n  const P = 'huit-khobai-nht', t = msg.topic, v = String(msg.payload);\n  if (t === P + '/trangthai') {\n    flow.set('wokwiOn', v === 'online');\n    return { topic: 'kho/status', payload: v, retain: true };\n  }\n  const m = t.match(/^huit-khobai-nht\\/khu([1-3])\\/(pir|den)$/);\n  if (!m) return null;\n  const w = flow.get('w') || {};\n  const z = w[m[1]] = w[m[1]] || { pir: 0, on: 0 };\n  if (m[2] === 'pir') z.pir = +(v === '1'); else z.on = +(v === 'ON');\n  flow.set('w', w);\n  return { topic: 'kho/zone/' + 'ABC'[m[1] - 1], payload: { pir: z.pir, on: z.on }, retain: true };",
+        "func": "// Wokwi (HiveMQ, PREFIX huit-khobai-nht) -> topic kho/* mà cả flow đang dùng\n  const P = 'huit-khobai-nht', t = msg.topic, v = String(msg.payload);\n  if (t === P + '/nangluong/reset') { flow.set('e', { used: 0, base: 0 }); return null; }  // nút 'đặt lại bộ đếm' trên web\n  if (t === P + '/trangthai') {\n    flow.set('wokwiOn', v === 'online');\n    return { topic: 'kho/status', payload: v, retain: true };\n  }\n  const m = t.match(/^huit-khobai-nht\\/khu([1-3])\\/(pir|den)$/);\n  if (!m) return null;\n  const w = flow.get('w') || {};\n  const z = w[m[1]] = w[m[1]] || { pir: 0, on: 0 };\n  if (m[2] === 'pir') z.pir = +(v === '1'); else z.on = +(v === 'ON');\n  flow.set('w', w);\n  return { topic: 'kho/zone/' + 'ABC'[m[1] - 1], payload: { pir: z.pir, on: z.on }, retain: true };",
         "outputs": 1,
         "timeout": 0,
         "noerr": 0,
@@ -871,10 +874,10 @@
         "id": "mqL",
         "type": "mqtt out",
         "z": "tab1",
-        "name": "(theo msg.topic, HiveMQ)",
+        "name": "(theo msg.topic/msg.retain, HiveMQ)",
         "topic": "",
         "qos": "0",
-        "retain": "false",
+        "retain": "",
         "respTopicType": "str",
         "contentType": "",
         "userProps": "",

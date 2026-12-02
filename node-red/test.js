@@ -29,6 +29,8 @@ assert.strictEqual(ctx.e.used, 0);                                    // qua 120
 ctx.e.t = Date.now() - 60000;
 run('f2', {});
 assert(Math.abs(ctx.e.used - 2 * 150 / 60 / 1000) < 1e-6, ctx.e.used); // 2 khu * 150W * 1 phut
+const nl = run('f2', {})[2];                                          // so lieu gui index.html qua HiveMQ
+assert.deepStrictEqual([nl.topic, nl.retain, nl.payload.pct], ['huit-khobai-nht/nangluong', true, 33]);
 
 // f3: URL Blynk
 const u = run('f3', {}).url;
@@ -49,6 +51,9 @@ assert.strictEqual(sim({ topic: '' }), '010');                          // tick:
 assert.strictEqual(sim({ topic: 'kho/cmd/mode', payload: 'on' }), '111');
 assert.strictEqual(sim({ topic: 'kho/cmd/mode', payload: 'off' }), '000');
 assert.strictEqual(sim({ topic: 'kho/cmd/mode', payload: 'auto' }), '010');
+assert.strictEqual(run('f6', { topic: '' })[0][0].payload, 'sim');                   // sim khong gia danh 'online'
+assert.strictEqual(state('kho/status', 'sim')[5].payload, 'Mô phỏng (Wokwi/ESP32 chưa chạy)');
+state('kho/status', 'online');
 // f7/f8: cau noi Wokwi (HiveMQ) <-> kho/*
 const W = 'huit-khobai-nht/';
 assert.strictEqual(run('f7', { topic: W + 'khu1/chedo', payload: 'AUTO' }), null);   // topic khong lien quan
@@ -62,6 +67,8 @@ assert.strictEqual(ctx.wokwiOn, true);
 assert.deepStrictEqual(run('f6', { topic: '' }), null);                              // Wokwi online -> sim im lang
 run('f7', { topic: W + 'trangthai', payload: 'offline' });
 assert.notStrictEqual(run('f6', { topic: '' }), null);                               // Wokwi offline -> sim chay lai
+assert.strictEqual(run('f7', { topic: W + 'nangluong/reset', payload: '' }), null);  // web bam "dat lai bo dem"
+assert.strictEqual(ctx.e.used, 0);
 const cmds = run('f8', { payload: 'on' })[0];
 assert.deepStrictEqual(cmds.map(c => c.topic + '=' + c.payload),
   [1, 2, 3].map(n => W + 'khu' + n + '/lenh=ON'));

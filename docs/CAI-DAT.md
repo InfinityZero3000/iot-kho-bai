@@ -58,7 +58,7 @@ Cần máy tính có Internet vì trang nạp thư viện `mqtt.js` từ CDN.
 |---|---|---|
 | `PREFIX` = `huit-khobai-nht` | `src/main.cpp` | Broker công cộng dùng chung với mọi người, nên đổi thành chuỗi riêng của bạn |
 | Ô "Tiền tố topic" | `dashboard.html` (mục Cài đặt kết nối) | Phải trùng `PREFIX` |
-| `HOLD_MS` = 5000 | `src/main.cpp` | Thời gian giữ đèn sau khi xe nâng rời khu |
+| `HOLD_MS` = 2000 | `src/main.cpp` | Thời gian giữ đèn sau khi xe nâng rời khu |
 | Chân GPIO | `src/main.cpp`, `diagram.json` | PIR: 13, 14, 27. Relay: 25, 26, 33 |
 
 Topic MQTT của bản A:
@@ -69,6 +69,7 @@ Topic MQTT của bản A:
 | `huit-khobai-nht/khuN/den` | ESP32 → broker | `ON` hoặc `OFF` |
 | `huit-khobai-nht/khuN/chedo` | ESP32 → broker | `AUTO`, `ON`, `OFF` |
 | `huit-khobai-nht/khuN/lenh` | dashboard → ESP32 | `AUTO`, `ON`, `OFF` |
+| `huit-khobai-nht/khuN/xe` | index.html → ESP32 | `1` = xe nâng ảo vào/đang trong khu (gửi lặp mỗi 0,5s, ESP32 coi như PIR báo có xe), `0` = rời khu. Mất tin thì hết hạn sau 1,5s |
 | `huit-khobai-nht/trangthai` | ESP32 → broker | `online` / `offline` (Last Will) |
 
 ## 3. Bản B: ESP32 thật, Node-RED, Blynk

@@ -161,14 +161,15 @@ dialog .row{margin-top:var(--s5);justify-content:flex-end}
 const $ = s => document.querySelector(s);
 const ZN = ['A', 'B', 'C'], PIN = [[34, 25], [35, 26], [32, 27]];
 const PREFIX = 'huit-khobai-nht';                     // phải trùng PREFIX trong src/main.cpp (Wokwi)
-const ZW = 300, SY = 122, RANGE = 170;                // bề rộng khu, vị trí PIR, tầm PIR (đơn vị SVG)
+const ZW = 300, SY = 122, RANGE = 150;                // bề rộng khu, vị trí PIR, tầm PIR (đơn vị SVG) – ≤ nửa khu để PIR không bắt xe ở khu bên cạnh
 const lim = (v, a, b) => Math.min(b, Math.max(a, v));
 // ponytail: cấu hình lưu localStorage, hỏng thì dùng mặc định
-const cfg = { url: 'wss://broker.hivemq.com:8884/mqtt', watt: 150, hold: 3, mode: 'sim', ...(() => { try { return JSON.parse(localStorage.kho) } catch { return {} } })() };
+const cfg = { url: 'wss://broker.hivemq.com:8884/mqtt', watt: 150, hold: 2, mode: 'sim', ...(() => { try { return JSON.parse(localStorage.kho) } catch { return {} } })() };
 const save = () => { try { localStorage.kho = JSON.stringify(cfg) } catch {} };
 
 let zs, cmd = 'auto', auto = true, esp = null, conn = 'off', client = null;
 let e = { used: 0, base: 0 };
+let nr = null;  // điện năng do Node-RED tính (Wh), có thì Live MQTT hiển thị số này cho khớp Node-RED/Blynk
 const fk = { x: 40, y: 170, dir: 1, wait: 0, show: true };
 
 /* ---------- vẽ bản đồ ---------- */
@@ -203,36 +204,69 @@ const log = (msg, cls = '') => {
   $('#log').prepend(li);
   while ($('#log').children.length > 60) $('#log').lastChild.remove();
 };
+let lastHit = 0;
 const resetZones = () => { zs = ZN.map(() => ({ pir: false, on: false, seen: -1e9 })); };
 const setZ = (i, pir, on) => {
   const z = zs[i];
+  if (pir && !z.pir) lastHit = i;  // khu vừa phát hiện xe (để vẽ xe nâng khi không lái)
   if (pir !== z.pir) log(`Khu ${ZN[i]}: ${pir ? 'phát hiện xe nâng (PIR)' : 'xe nâng rời khu'}`, 'pir');
   if (on !== z.on) log(`Khu ${ZN[i]}: relay ${on ? 'BẬT – đèn sáng' : 'TẮT – đèn tắt'}`, 'on');
   z.pir = pir; z.on = on;
 };
 
 /* ---------- mô phỏng ---------- */
-function simStep(dt, t) {
-  if (auto) {
-    if (fk.wait > 0) fk.wait -= dt;
-    else {
-      fk.x += fk.dir * 100 * dt;
-      if (fk.x >= 870 || fk.x <= 30) { fk.x = lim(fk.x, 30, 870); fk.dir *= -1; fk.wait = 1.2; }
-    }
+// PIR bắt xe khi THÂN xe (kể cả càng nâng) chạm vùng tròn, không phải khi tâm xe vào.
+// ahead > 0: mở rộng thân xe theo hướng chạy (bù độ trễ mạng ở Live MQTT).
+const inRange = (i, ahead = 0) => {
+  const a = fk.x - 18 * fk.dir, b = fk.x + 30 * fk.dir;            // đuôi xe, mũi càng nâng (xem hình #fk)
+  const x1 = Math.min(a, b, a + ahead, b + ahead), x2 = Math.max(a, b, a + ahead, b + ahead);
+  const cx = i * ZW + ZW / 2;
+  return Math.hypot(lim(cx, x1, x2) - cx, lim(SY, fk.y - 14, fk.y + 14) - SY) < RANGE;
+};
+function drive(dt) {  // xe nâng tự chạy qua lại A ↔ C
+  if (!auto) return;
+  if (fk.wait > 0) fk.wait -= dt;
+  else {
+    fk.x += fk.dir * 100 * dt;
+    if (fk.x >= 870 || fk.x <= 30) { fk.x = lim(fk.x, 30, 870); fk.dir *= -1; fk.wait = 1.2; }
   }
+}
+function simStep(dt, t) {
+  drive(dt);
   zs.forEach((z, i) => {
-    const pir = Math.hypot(fk.x - (i * ZW + ZW / 2), fk.y - SY) < RANGE;
+    const pir = inRange(i);
     if (pir) z.seen = t;
     setZ(i, pir, cmd === 'on' || (cmd === 'auto' && t - z.seen < cfg.hold));
   });
 }
 
-/* ---------- live MQTT (topic theo esp32/src/main.cpp) ---------- */
-function liveStep(dt) {
-  const hit = zs.map((z, i) => z.pir ? i * ZW + ZW / 2 : null).filter(v => v !== null);
-  fk.show = hit.length > 0;
-  if (!fk.show) return;
-  const tx = hit.reduce((a, b) => a + b) / hit.length;
+/* ---------- live MQTT (topic theo src/main.cpp + node-red) ---------- */
+let lastXe = 0, inZ = [false, false, false], px = null, vx = 0;
+// Độ trễ web -> HiveMQ -> Wokwi -> HiveMQ -> web đo được ~0,5-1s. Gửi sớm theo hướng chạy để đèn Wokwi sáng
+// đúng lúc xe chạm vùng tròn. ponytail: hằng số hiệu chỉnh tay; Wokwi/mạng chậm hơn thì tăng, đèn sáng sớm quá thì giảm.
+const LEAD_S = 0.8;
+const sendXe = (i, v) => client && conn === 'ok' && client.publish(`${PREFIX}/khu${i + 1}/xe`, v ? '1' : '0');
+function liveStep(dt, ms) {
+  if (auto || drag) {  // web lái xe nâng: gửi "PIR ảo" cho Wokwi, đèn do ESP32 quyết định rồi báo về
+    fk.show = true;
+    drive(dt);
+    if (px !== null && dt > 0) vx += ((fk.x - px) / dt - vx) * Math.min(1, dt * 10);  // vận tốc (tự chạy hoặc kéo tay)
+    px = fk.x;
+    const beat = ms - lastXe > 500;  // gửi lặp "1" để ESP32 biết web còn sống (hết hạn sau 1,5s mô phỏng)
+    if (beat) lastXe = ms;
+    ZN.forEach((_, i) => {
+      const v = inRange(i, vx * LEAD_S);
+      if (v !== inZ[i] || (v && beat)) sendXe(i, v);  // vào/ra khu: gửi ngay, không chờ nhịp 0,5s
+      inZ[i] = v;
+    });
+    return;
+  }
+  inZ.forEach((v, i) => v && sendXe(i, false));  // vừa tắt "Xe nâng tự chạy": báo xe đã rời khu
+  inZ = [false, false, false]; px = null; vx = 0;
+  // không lái: xe nâng hiển thị ở khu PIR thật vừa phát hiện (bấm Simulate motion trong Wokwi)
+  if (!zs.some(z => z.pir)) { fk.show = false; return; }
+  fk.show = true;
+  const tx = (zs[lastHit].pir ? lastHit : zs.findIndex(z => z.pir)) * ZW + ZW / 2;
   fk.dir = tx >= fk.x ? 1 : -1;
   fk.x += (tx - fk.x) * Math.min(1, dt * 4);
 }
@@ -247,6 +281,7 @@ function connect() {
   client.on('message', (t, p) => {
     const s = p.toString();
     if (t === 'kho/status') { esp = s === 'online'; log('ESP32 ' + (esp ? 'online' : 'OFFLINE'), esp ? '' : 'err'); return; }
+    if (t === PREFIX + '/nangluong') { try { const j = JSON.parse(s); nr = { used: j.used * 1000, base: j.base * 1000, at: Date.now() }; } catch {} return; }
     if (t === PREFIX + '/trangthai') { esp = s === 'online'; log('ESP32 (Wokwi) ' + (esp ? 'online' : 'OFFLINE'), esp ? '' : 'err'); return; }
     const w = t.match(new RegExp('^' + PREFIX + '/khu([1-3])/(pir|den)$'));  // giao thức Wokwi: pir=1|0, den=ON|OFF
     if (w) { const i = w[1] - 1, z = zs[i]; w[2] === 'pir' ? setZ(i, s === '1', z.on) : setZ(i, z.pir, s === 'ON'); return; }
@@ -255,22 +290,25 @@ function connect() {
     try { const j = JSON.parse(s); setZ(m[1].charCodeAt(0) - 65, !!+j.pir, !!+j.on); } catch { log('Payload lỗi ở ' + t + ': ' + s, 'err'); }
   });
 }
-function disconnect() { if (client) { client.end(true); client = null; } conn = 'off'; }
+function disconnect() { if (client) { client.end(true); client = null; } conn = 'off'; nr = null; }
 
 /* ---------- vòng lặp ---------- */
 let last = performance.now();
 function frame(now) {
   const dt = Math.min(.05, (now - last) / 1000); last = now;
-  cfg.mode === 'sim' ? simStep(dt, now / 1000) : liveStep(dt);
-  const on = zs.filter(z => z.on).length, live = cfg.mode === 'sim' || (conn === 'ok' && esp !== false);
+  cfg.mode === 'sim' ? simStep(dt, now / 1000) : liveStep(dt, now);
+  // ESP32/Wokwi offline: trạng thái trên broker là của lần chạy trước (retained), không vẽ như đang sáng
+  const lost = cfg.mode === 'live' && esp === false;
+  const view = lost ? zs.map(() => ({ pir: false, on: false })) : zs;
+  const on = view.filter(z => z.on).length, live = cfg.mode === 'sim' || (conn === 'ok' && esp !== false);
   if (live) { e.used += on * cfg.watt * dt / 3600; e.base += 3 * cfg.watt * dt / 3600; }
 
-  zs.forEach((z, i) => {
+  view.forEach((z, i) => {
     $('#z' + i).classList.toggle('on', z.on); $('#z' + i).classList.toggle('pir', z.pir);
     const c = $('#c' + i); c.classList.toggle('on', z.on);
-    c.querySelector('.badge').textContent = z.on ? 'ĐANG SÁNG' : 'TẮT';
-    const p = c.querySelector('.p'); p.textContent = z.pir ? 'Có xe nâng' : 'Không có xe'; p.classList.toggle('hit', z.pir);
-    c.querySelector('.r').textContent = z.on ? 'ON' : 'OFF';
+    c.querySelector('.badge').textContent = lost ? 'KHÔNG RÕ' : z.on ? 'ĐANG SÁNG' : 'TẮT';
+    const p = c.querySelector('.p'); p.textContent = lost ? '—' : z.pir ? 'Có xe nâng' : 'Không có xe'; p.classList.toggle('hit', z.pir);
+    c.querySelector('.r').textContent = lost ? '—' : z.on ? 'ON' : 'OFF';
     c.querySelector('.w').textContent = (z.on ? cfg.watt : 0) + ' W';
   });
   $('#fk').setAttribute('transform', `translate(${fk.x.toFixed(1)} ${fk.y})`);
@@ -278,9 +316,10 @@ function frame(now) {
   $('#fkd').setAttribute('transform', `scale(${fk.dir} 1)`);
   $('#kP').textContent = on * cfg.watt + ' W';
   $('#kOn').textContent = `${on}/3 khu sáng`;
-  $('#kU').textContent = e.used.toFixed(2);
-  $('#kB').textContent = e.base.toFixed(2);
-  $('#kS').textContent = (e.base ? Math.round((1 - e.used / e.base) * 100) : 0) + '%';
+  const E = nr && Date.now() - nr.at < 15000 ? nr : e;  // Node-RED gửi mỗi 5s; quá 15s không có (Node-RED tắt) thì tự tính
+  $('#kU').textContent = E.used.toFixed(2);
+  $('#kB').textContent = E.base.toFixed(2);
+  $('#kS').textContent = (E.base ? Math.round((1 - E.used / E.base) * 100) : 0) + '%';
   requestAnimationFrame(frame);
 }
 
@@ -288,11 +327,11 @@ function frame(now) {
 function paint() {
   document.querySelectorAll('[data-mode]').forEach(b => b.classList.toggle('on', b.dataset.mode === cfg.mode));
   document.querySelectorAll('[data-cmd]').forEach(b => b.classList.toggle('on', b.dataset.cmd === cmd));
-  $('#autoBtn').hidden = cfg.mode !== 'sim';
   $('#autoBtn').setAttribute('aria-pressed', auto);
-  $('#hint').textContent = cfg.mode === 'sim' ? 'Kéo/chạm trên bản đồ để di chuyển xe nâng' : 'Dữ liệu thật từ ESP32 – xe nâng hiển thị theo PIR';
+  $('#hint').textContent = cfg.mode === 'sim' ? 'Kéo/chạm trên bản đồ để di chuyển xe nâng'
+    : auto ? 'Xe nâng ảo gửi PIR tới Wokwi – đèn do ESP32 bật/tắt' : 'Kéo xe nâng, hoặc bấm PIR trong Wokwi';
   const [cls, txt] = cfg.mode === 'sim' ? ['', 'Đang mô phỏng']
-    : conn === 'ok' ? [esp === false ? 'err' : 'ok', esp === null ? 'MQTT · chờ ESP32…' : esp ? 'MQTT · ESP32 online' : 'MQTT · ESP32 OFFLINE']
+    : conn === 'ok' ? [esp === false ? 'err' : 'ok', esp === null ? 'MQTT OK · chờ ESP32…' : esp ? 'MQTT OK · ESP32 online' : 'MQTT OK · ESP32/Wokwi chưa chạy']
     : conn === 'err' ? ['err', 'Lỗi kết nối broker'] : ['wait', 'Đang kết nối broker…'];
   $('#cdot').className = 'dot ' + cls;
   $('#ctext').textContent = txt;
@@ -316,7 +355,10 @@ document.querySelectorAll('[data-cmd]').forEach(b => b.onclick = () => {
   log('Chế độ đèn: ' + b.textContent); paint();
 });
 $('#autoBtn').onclick = () => { auto = !auto; paint(); };
-$('#reset').onclick = ev => { ev.preventDefault(); e = { used: 0, base: 0 }; };
+$('#reset').onclick = ev => {
+  ev.preventDefault(); e = { used: 0, base: 0 };
+  if (nr && client) { nr = { used: 0, base: 0, at: Date.now() }; client.publish(PREFIX + '/nangluong/reset', '1'); }  // đặt lại luôn bộ đếm Node-RED
+};
 
 const svg = $('#map'); let drag = false;
 const move = ev => {
@@ -325,7 +367,7 @@ const move = ev => {
   if (Math.abs(nx - fk.x) > .5) fk.dir = nx > fk.x ? 1 : -1;
   fk.x = nx; fk.y = lim(q.y, 140, 200);
 };
-svg.onpointerdown = ev => { if (cfg.mode !== 'sim') return; drag = true; auto = false; svg.setPointerCapture(ev.pointerId); move(ev); };
+svg.onpointerdown = ev => { drag = true; auto = false; svg.setPointerCapture(ev.pointerId); move(ev); };
 svg.onpointermove = ev => drag && move(ev);
 svg.onpointerup = svg.onpointercancel = () => { drag = false; };
 
